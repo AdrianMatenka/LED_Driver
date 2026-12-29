@@ -188,37 +188,66 @@ void printHelp()
 
 void serialCommandTask(void*)
 {
-    char line[32];
+    // ESP-IDF monitor may deliver UART input in small chunks rather than
+    // complete lines. Read characters and assemble a command until Enter.
+    char line[32] = {};
+    std::size_t length = 0;
 
     while (true) {
-        if (std::fgets(line, sizeof(line), stdin) == nullptr) {
-            vTaskDelay(pdMS_TO_TICKS(50));
+        const int input = std::getchar();
+
+        if (input == EOF) {
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
-        line[strcspn(line, "\r\n")] = '\0';
+        const char ch = static_cast<char>(input);
 
-        if (std::strcmp(line, "help") == 0) {
-            printHelp();
+        if (ch == '\\r' || ch == '\\n') {
+            if (length == 0) {
+                continue;
+            }
+
+            line[length] = '\\0';
+            length = 0;
+
+            if (std::strcmp(line, "help") == 0) {
+                printHelp();
+                continue;
+            }
+
+            Command command;
+            if (std::strcmp(line, "next") == 0) {
+                command = Command::Next;
+            } else if (std::strcmp(line, "restart") == 0) {
+                command = Command::Restart;
+            } else if (std::strcmp(line, "status") == 0) {
+                command = Command::Status;
+            } else {
+                ESP_LOGW(kTag, "Unknown command: '%s'. Type 'help'.", line);
+                continue;
+            }
+
+            if (s_commandQueue != nullptr) {
+                xQueueSend(s_commandQueue, &command, 0);
+            }
             continue;
         }
 
-        Command command;
-        if (std::strcmp(line, "next") == 0) {
-            command = Command::Next;
-        } else if (std::strcmp(line, "restart") == 0) {
-            command = Command::Restart;
-        } else if (std::strcmp(line, "status") == 0) {
-            command = Command::Status;
-        } else if (line[0] == '\0') {
-            continue;
-        } else {
-            ESP_LOGW(kTag, "Unknown command: '%s'. Type 'help' in the serial monitor.", line);
+        if (ch == '\\b' || ch == 0x7f) {
+            if (length > 0) {
+                --length;
+            }
             continue;
         }
 
-        if (s_commandQueue != nullptr) {
-            xQueueSend(s_commandQueue, &command, 0);
+        if (ch >= 32 && ch <= 126) {
+            if (length < sizeof(line) - 1) {
+                line[length++] = ch;
+            } else {
+                length = 0;
+                ESP_LOGW(kTag, "Command too long; input cleared.");
+            }
         }
     }
 }

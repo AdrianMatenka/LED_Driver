@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 #include "driver/gpio.h"
 #include "driver/rmt_encoder.h"
@@ -10,25 +12,19 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 namespace {
 
 constexpr char kTag[] = "LED_TEST";
-
-// Change this only if the DATA wire is connected to another ESP32 GPIO.
 constexpr gpio_num_t kDataGpio = GPIO_NUM_18;
-
-// 20 MHz RMT resolution gives 50 ns per tick.
 constexpr std::uint32_t kRmtResolutionHz = 20'000'000;
-constexpr std::uint16_t kResetLowTicks = 6'000; // 300 us
+constexpr std::uint16_t kResetLowTicks = 6'000;
 constexpr std::size_t kPixelCount = 2;
 constexpr std::size_t kBitsPerPixel = 24;
-constexpr std::size_t kDataSymbolCount = kPixelCount * kBitsPerPixel;
-constexpr std::size_t kTotalSymbolCount = kDataSymbolCount + 1;
-constexpr std::uint8_t kTestBrightness = 32; // About 12.5% of full scale
-constexpr TickType_t kPatternHoldMs = 3000;
-constexpr TickType_t kBlackHoldMs = 2000;
+constexpr std::size_t kTotalSymbolCount = kPixelCount * kBitsPerPixel + 1;
+constexpr std::uint8_t kTestBrightness = 32;
 
 struct Pixel {
     std::uint8_t red;
@@ -60,9 +56,6 @@ struct TestCase {
     const char* label;
 };
 
-// Tick durations at 20 MHz (one tick = 50 ns).
-// These are diagnostic timing candidates, not a claim that the lamp model
-// uses any particular LED controller IC.
 constexpr TestCase kTestCases[] = {
     {{"800 kHz candidate A", 8, 17, 16, 9}, ColorOrder::Grb, "800 kHz A / GRB"},
     {{"800 kHz candidate A", 8, 17, 16, 9}, ColorOrder::Rgb, "800 kHz A / RGB"},
@@ -84,8 +77,15 @@ constexpr NamedFrame kFrames[] = {
     {{{kTestBrightness, 12, 0}, {0, 20, kTestBrightness}}, "pixel 1 AMBER, pixel 2 CYAN"},
 };
 
+enum class Command : std::uint8_t {
+    Next,
+    Restart,
+    Status,
+};
+
 rmt_channel_handle_t s_txChannel = nullptr;
 rmt_encoder_handle_t s_copyEncoder = nullptr;
+QueueHandle_t s_commandQueue = nullptr;
 
 void appendPixelBytes(
     std::array<std::uint8_t, kPixelCount * 3>& bytes,
@@ -104,9 +104,7 @@ void appendPixelBytes(
     }
 }
 
-rmt_symbol_word_t makeBitSymbol(
-    bool bit,
-    const TimingProfile& timing)
+rmt_symbol_word_t makeBitSymbol(bool bit, const TimingProfile& timing)
 {
     rmt_symbol_word_t symbol = {};
     symbol.level0 = 1;
@@ -133,25 +131,21 @@ void initializeRmt()
     ESP_ERROR_CHECK(rmt_new_copy_encoder(&encoderConfig, &s_copyEncoder));
     ESP_ERROR_CHECK(rmt_enable(s_txChannel));
 
-    ESP_LOGI(
-        kTag,
-        "RMT ready: GPIO %d, resolution %lu Hz",
-        static_cast<int>(kDataGpio),
-        static_cast<unsigned long>(kRmtResolutionHz));
+    ESP_LOGI(kTag, "RMT ready: GPIO %d, resolution %lu Hz",
+             static_cast<int>(kDataGpio),
+             static_cast<unsigned long>(kRmtResolutionHz));
 }
 
 void transmitFrame(const Frame& frame, const TestCase& testCase)
 {
     std::array<std::uint8_t, kPixelCount * 3> bytes = {};
     std::size_t byteOffset = 0;
-
     appendPixelBytes(bytes, byteOffset, frame.first, testCase.order);
     appendPixelBytes(bytes, byteOffset, frame.second, testCase.order);
 
     std::array<rmt_symbol_word_t, kTotalSymbolCount> symbols = {};
     std::size_t symbolOffset = 0;
 
-    // WS281x-style protocols send the most significant bit first.
     for (const std::uint8_t byte : bytes) {
         for (int bitIndex = 7; bitIndex >= 0; --bitIndex) {
             const bool bit = (byte & (1U << bitIndex)) != 0;
@@ -159,7 +153,6 @@ void transmitFrame(const Frame& frame, const TestCase& testCase)
         }
     }
 
-    // Keep DATA low long enough to latch the frame on common addressable LEDs.
     rmt_symbol_word_t resetSymbol = {};
     resetSymbol.level0 = 0;
     resetSymbol.duration0 = kResetLowTicks;
@@ -177,7 +170,6 @@ void transmitFrame(const Frame& frame, const TestCase& testCase)
         symbols.data(),
         sizeof(symbols),
         &transmitConfig));
-
     ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_txChannel, 1000));
 }
 
@@ -186,62 +178,120 @@ Frame makeBlackFrame()
     return {{0, 0, 0}, {0, 0, 0}};
 }
 
+void printHelp()
+{
+    ESP_LOGI(kTag, "Serial commands (type command in idf.py monitor and press Enter):");
+    ESP_LOGI(kTag, "  next    - advance to the next pattern/test");
+    ESP_LOGI(kTag, "  restart - restart current test at pattern 1");
+    ESP_LOGI(kTag, "  status  - print current test and expected colors");
+}
+
+void serialCommandTask(void*)
+{
+    char line[32];
+
+    while (true) {
+        if (std::fgets(line, sizeof(line), stdin) == nullptr) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        line[strcspn(line, "\r\n")] = '\0';
+
+        Command command;
+        if (std::strcmp(line, "next") == 0) {
+            command = Command::Next;
+        } else if (std::strcmp(line, "restart") == 0) {
+            command = Command::Restart;
+        } else if (std::strcmp(line, "status") == 0) {
+            command = Command::Status;
+        } else if (line[0] == '\0') {
+            continue;
+        } else {
+            ESP_LOGW(kTag, "Unknown command: '%s'. Type 'help' in the serial monitor.", line);
+            continue;
+        }
+
+        if (s_commandQueue != nullptr) {
+            xQueueSend(s_commandQueue, &command, 0);
+        }
+    }
+}
+
+void showCurrentPattern(std::size_t testIndex, std::size_t patternIndex)
+{
+    const TestCase& testCase = kTestCases[testIndex];
+    const NamedFrame& pattern = kFrames[patternIndex];
+
+    ESP_LOGI(kTag, "");
+    ESP_LOGI(kTag, "========== TEST %u/%u ==========",
+             static_cast<unsigned>(testIndex + 1),
+             static_cast<unsigned>(sizeof(kTestCases) / sizeof(kTestCases[0])));
+    ESP_LOGI(kTag, "PROTOCOL: %s", testCase.label);
+    ESP_LOGI(kTag, "PATTERN: %u/%u", static_cast<unsigned>(patternIndex + 1),
+             static_cast<unsigned>(sizeof(kFrames) / sizeof(kFrames[0])));
+    ESP_LOGI(kTag, "EXPECTED: %s", pattern.description);
+    ESP_LOGI(kTag, "Waiting. Type 'next' + Enter to continue.");
+    transmitFrame(pattern.frame, testCase);
+}
+
 } // namespace
 
 void led_protocol_test_run()
 {
     initializeRmt();
 
-    ESP_LOGW(kTag, "Diagnostic mode: two pixels only, low brightness.");
-    ESP_LOGW(kTag, "GPIO %d is DATA. Keep the original controller disconnected.",
+    s_commandQueue = xQueueCreate(4, sizeof(Command));
+    ESP_ERROR_CHECK(s_commandQueue == nullptr ? ESP_ERR_NO_MEM : ESP_OK);
+
+    BaseType_t taskCreated = xTaskCreate(
+        serialCommandTask,
+        "led_serial_cmd",
+        3072,
+        nullptr,
+        5,
+        nullptr);
+    ESP_ERROR_CHECK(taskCreated == pdPASS ? ESP_OK : ESP_FAIL);
+
+    ESP_LOGW(kTag, "Manual two-pixel protocol test. DATA=GPIO%d, low brightness.",
              static_cast<int>(kDataGpio));
-    ESP_LOGW(kTag, "Watch the serial log: each timing/order candidate is labelled.");
+    printHelp();
 
-    constexpr std::size_t testCaseCount = sizeof(kTestCases) / sizeof(kTestCases[0]);
-    constexpr std::size_t frameCount = sizeof(kFrames) / sizeof(kFrames[0]);
+    constexpr std::size_t testCount = sizeof(kTestCases) / sizeof(kTestCases[0]);
+    constexpr std::size_t patternCount = sizeof(kFrames) / sizeof(kFrames[0]);
 
-    std::size_t cycle = 0;
+    std::size_t testIndex = 0;
+    std::size_t patternIndex = 0;
+
+    showCurrentPattern(testIndex, patternIndex);
 
     while (true) {
-        ++cycle;
-        ESP_LOGI(kTag, "========== TEST CYCLE %lu ==========",
-                 static_cast<unsigned long>(cycle));
-
-        for (std::size_t testIndex = 0; testIndex < testCaseCount; ++testIndex) {
-            const TestCase& testCase = kTestCases[testIndex];
-
-            ESP_LOGI(
-                kTag,
-                "TEST %u/%u: %s | timing: %s | T0=%u/%u ticks, T1=%u/%u ticks",
-                static_cast<unsigned>(testIndex + 1),
-                static_cast<unsigned>(testCaseCount),
-                testCase.label,
-                testCase.timing.name,
-                testCase.timing.bit0High,
-                testCase.timing.bit0Low,
-                testCase.timing.bit1High,
-                testCase.timing.bit1Low);
-
-            for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
-                ESP_LOGI(
-                    kTag,
-                    "PATTERN %u/%u: %s (hold %lu ms)",
-                    static_cast<unsigned>(frameIndex + 1),
-                    static_cast<unsigned>(frameCount),
-                    kFrames[frameIndex].description,
-                    static_cast<unsigned long>(kPatternHoldMs));
-
-                transmitFrame(kFrames[frameIndex].frame, testCase);
-                vTaskDelay(pdMS_TO_TICKS(kPatternHoldMs));
-            }
-
-            ESP_LOGI(kTag, "PATTERN: both pixels BLACK (hold %lu ms)",
-                     static_cast<unsigned long>(kBlackHoldMs));
-            transmitFrame(makeBlackFrame(), testCase);
-            vTaskDelay(pdMS_TO_TICKS(kBlackHoldMs));
+        Command command;
+        if (xQueueReceive(s_commandQueue, &command, portMAX_DELAY) != pdTRUE) {
+            continue;
         }
 
-        ESP_LOGI(kTag, "End of cycle. Repeating test candidates.");
-        vTaskDelay(pdMS_TO_TICKS(1500));
+        if (command == Command::Status) {
+            showCurrentPattern(testIndex, patternIndex);
+            continue;
+        }
+
+        if (command == Command::Restart) {
+            patternIndex = 0;
+            showCurrentPattern(testIndex, patternIndex);
+            continue;
+        }
+
+        // 'next' advances one pattern at a time. After the final pattern,
+        // it clears the pixels and advances to the next timing/order candidate.
+        if (patternIndex + 1 < patternCount) {
+            ++patternIndex;
+        } else {
+            transmitFrame(makeBlackFrame(), kTestCases[testIndex]);
+            testIndex = (testIndex + 1) % testCount;
+            patternIndex = 0;
+        }
+
+        showCurrentPattern(testIndex, patternIndex);
     }
 }

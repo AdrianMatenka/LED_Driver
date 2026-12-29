@@ -27,6 +27,8 @@ constexpr std::size_t kBitsPerPixel = 24;
 constexpr std::size_t kDataSymbolCount = kPixelCount * kBitsPerPixel;
 constexpr std::size_t kTotalSymbolCount = kDataSymbolCount + 1;
 constexpr std::uint8_t kTestBrightness = 32; // About 12.5% of full scale
+constexpr TickType_t kPatternHoldMs = 3000;
+constexpr TickType_t kBlackHoldMs = 2000;
 
 struct Pixel {
     std::uint8_t red;
@@ -70,11 +72,16 @@ constexpr TestCase kTestCases[] = {
     {{"400 kHz legacy candidate", 10, 40, 24, 26}, ColorOrder::Rgb, "400 kHz / RGB"},
 };
 
-constexpr Frame kFrames[] = {
-    {{kTestBrightness, 0, 0}, {0, kTestBrightness, 0}},              // red / green
-    {{0, kTestBrightness, 0}, {0, 0, kTestBrightness}},              // green / blue
-    {{0, 0, kTestBrightness}, {kTestBrightness, 0, 0}},              // blue / red
-    {{kTestBrightness, 12, 0}, {0, 20, kTestBrightness}},             // amber / cyan
+struct NamedFrame {
+    Frame frame;
+    const char* description;
+};
+
+constexpr NamedFrame kFrames[] = {
+    {{{kTestBrightness, 0, 0}, {0, kTestBrightness, 0}}, "pixel 1 RED, pixel 2 GREEN"},
+    {{{0, kTestBrightness, 0}, {0, 0, kTestBrightness}}, "pixel 1 GREEN, pixel 2 BLUE"},
+    {{{0, 0, kTestBrightness}, {kTestBrightness, 0, 0}}, "pixel 1 BLUE, pixel 2 RED"},
+    {{{kTestBrightness, 12, 0}, {0, 20, kTestBrightness}}, "pixel 1 AMBER, pixel 2 CYAN"},
 };
 
 rmt_channel_handle_t s_txChannel = nullptr;
@@ -216,12 +223,22 @@ void led_protocol_test_run()
                 testCase.timing.bit1Low);
 
             for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
-                transmitFrame(kFrames[frameIndex], testCase);
-                vTaskDelay(pdMS_TO_TICKS(900));
+                ESP_LOGI(
+                    kTag,
+                    "PATTERN %u/%u: %s (hold %lu ms)",
+                    static_cast<unsigned>(frameIndex + 1),
+                    static_cast<unsigned>(frameCount),
+                    kFrames[frameIndex].description,
+                    static_cast<unsigned long>(kPatternHoldMs));
+
+                transmitFrame(kFrames[frameIndex].frame, testCase);
+                vTaskDelay(pdMS_TO_TICKS(kPatternHoldMs));
             }
 
+            ESP_LOGI(kTag, "PATTERN: both pixels BLACK (hold %lu ms)",
+                     static_cast<unsigned long>(kBlackHoldMs));
             transmitFrame(makeBlackFrame(), testCase);
-            vTaskDelay(pdMS_TO_TICKS(1200));
+            vTaskDelay(pdMS_TO_TICKS(kBlackHoldMs));
         }
 
         ESP_LOGI(kTag, "End of cycle. Repeating test candidates.");

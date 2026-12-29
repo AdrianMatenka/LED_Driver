@@ -22,8 +22,7 @@ constexpr gpio_num_t kDataGpio = GPIO_NUM_18;
 constexpr std::uint32_t kRmtResolutionHz = 20'000'000;
 constexpr std::uint16_t kResetLowTicks = 6'000;
 constexpr std::size_t kPixelCount = 2;
-constexpr std::size_t kBitsPerPixel = 24;
-constexpr std::size_t kTotalSymbolCount = kPixelCount * kBitsPerPixel + 1;
+constexpr std::size_t kTotalSymbolCount = kPixelCount * 24 + 1;
 constexpr std::uint8_t kTestBrightness = 32;
 
 struct Pixel {
@@ -37,11 +36,6 @@ struct Frame {
     Pixel second;
 };
 
-enum class ColorOrder {
-    Grb,
-    Rgb,
-};
-
 struct TimingProfile {
     const char* name;
     std::uint16_t bit0High;
@@ -50,31 +44,23 @@ struct TimingProfile {
     std::uint16_t bit1Low;
 };
 
-struct TestCase {
-    TimingProfile timing;
-    ColorOrder order;
-    const char* label;
-};
-
-constexpr TestCase kTestCases[] = {
-    {{"800 kHz candidate A", 8, 17, 16, 9}, ColorOrder::Grb, "800 kHz A / GRB"},
-    {{"800 kHz candidate A", 8, 17, 16, 9}, ColorOrder::Rgb, "800 kHz A / RGB"},
-    {{"800 kHz candidate B", 6, 18, 12, 12}, ColorOrder::Grb, "800 kHz B / GRB"},
-    {{"800 kHz candidate B", 6, 18, 12, 12}, ColorOrder::Rgb, "800 kHz B / RGB"},
-    {{"400 kHz legacy candidate", 10, 40, 24, 26}, ColorOrder::Grb, "400 kHz / GRB"},
-    {{"400 kHz legacy candidate", 10, 40, 24, 26}, ColorOrder::Rgb, "400 kHz / RGB"},
-};
-
 struct NamedFrame {
     Frame frame;
     const char* description;
 };
 
+constexpr TimingProfile kTiming{"800 kHz candidate A", 8, 17, 16, 9};
+
+// Bytes are deliberately sent in RGB order. Each step lights only one
+// transmitted byte in one pixel, allowing the physical channel mapping
+// to be identified without the other pixel affecting the observation.
 constexpr NamedFrame kFrames[] = {
-    {{{kTestBrightness, 0, 0}, {0, kTestBrightness, 0}}, "pixel 1 RED, pixel 2 GREEN"},
-    {{{0, kTestBrightness, 0}, {0, 0, kTestBrightness}}, "pixel 1 GREEN, pixel 2 BLUE"},
-    {{{0, 0, kTestBrightness}, {kTestBrightness, 0, 0}}, "pixel 1 BLUE, pixel 2 RED"},
-    {{{kTestBrightness, 12, 0}, {0, 20, kTestBrightness}}, "pixel 1 AMBER, pixel 2 CYAN"},
+    {{{kTestBrightness, 0, 0}, {0, 0, 0}}, "LED 1: first byte only"},
+    {{{0, kTestBrightness, 0}, {0, 0, 0}}, "LED 1: second byte only"},
+    {{{0, 0, kTestBrightness}, {0, 0, 0}}, "LED 1: third byte only"},
+    {{{0, 0, 0}, {kTestBrightness, 0, 0}}, "LED 2: first byte only"},
+    {{{0, 0, 0}, {0, kTestBrightness, 0}}, "LED 2: second byte only"},
+    {{{0, 0, 0}, {0, 0, kTestBrightness}}, "LED 2: third byte only"},
 };
 
 enum class Command : std::uint8_t {
@@ -87,30 +73,13 @@ rmt_channel_handle_t s_txChannel = nullptr;
 rmt_encoder_handle_t s_copyEncoder = nullptr;
 QueueHandle_t s_commandQueue = nullptr;
 
-void appendPixelBytes(
-    std::array<std::uint8_t, kPixelCount * 3>& bytes,
-    std::size_t& offset,
-    const Pixel& pixel,
-    ColorOrder order)
-{
-    if (order == ColorOrder::Grb) {
-        bytes[offset++] = pixel.green;
-        bytes[offset++] = pixel.red;
-        bytes[offset++] = pixel.blue;
-    } else {
-        bytes[offset++] = pixel.red;
-        bytes[offset++] = pixel.green;
-        bytes[offset++] = pixel.blue;
-    }
-}
-
-rmt_symbol_word_t makeBitSymbol(bool bit, const TimingProfile& timing)
+rmt_symbol_word_t makeBitSymbol(bool bit)
 {
     rmt_symbol_word_t symbol = {};
     symbol.level0 = 1;
-    symbol.duration0 = bit ? timing.bit1High : timing.bit0High;
+    symbol.duration0 = bit ? kTiming.bit1High : kTiming.bit0High;
     symbol.level1 = 0;
-    symbol.duration1 = bit ? timing.bit1Low : timing.bit0Low;
+    symbol.duration1 = bit ? kTiming.bit1Low : kTiming.bit0Low;
     return symbol;
 }
 
@@ -136,12 +105,13 @@ void initializeRmt()
              static_cast<unsigned long>(kRmtResolutionHz));
 }
 
-void transmitFrame(const Frame& frame, const TestCase& testCase)
+void transmitFrame(const Frame& frame)
 {
-    std::array<std::uint8_t, kPixelCount * 3> bytes = {};
-    std::size_t byteOffset = 0;
-    appendPixelBytes(bytes, byteOffset, frame.first, testCase.order);
-    appendPixelBytes(bytes, byteOffset, frame.second, testCase.order);
+    // Raw RGB byte order: first, second, third byte for each pixel.
+    const std::array<std::uint8_t, kPixelCount * 3> bytes = {
+        frame.first.red, frame.first.green, frame.first.blue,
+        frame.second.red, frame.second.green, frame.second.blue
+    };
 
     std::array<rmt_symbol_word_t, kTotalSymbolCount> symbols = {};
     std::size_t symbolOffset = 0;
@@ -149,7 +119,7 @@ void transmitFrame(const Frame& frame, const TestCase& testCase)
     for (const std::uint8_t byte : bytes) {
         for (int bitIndex = 7; bitIndex >= 0; --bitIndex) {
             const bool bit = (byte & (1U << bitIndex)) != 0;
-            symbols[symbolOffset++] = makeBitSymbol(bit, testCase.timing);
+            symbols[symbolOffset++] = makeBitSymbol(bit);
         }
     }
 
@@ -180,29 +150,23 @@ Frame makeBlackFrame()
 
 void printHelp()
 {
-    ESP_LOGI(kTag, "Serial commands (type command in idf.py monitor and press Enter):");
-    ESP_LOGI(kTag, "  next    - advance to the next pattern/test");
-    ESP_LOGI(kTag, "  restart - restart current test at pattern 1");
-    ESP_LOGI(kTag, "  status  - print current test and expected colors");
+    ESP_LOGI(kTag, "Commands: next, restart, status, help (then Enter)");
+    ESP_LOGI(kTag, "Each test lights only one byte of one pixel.");
 }
 
 void serialCommandTask(void*)
 {
-    // ESP-IDF monitor may deliver UART input in small chunks rather than
-    // complete lines. Read characters and assemble a command until Enter.
     char line[32] = {};
     std::size_t length = 0;
 
     while (true) {
         const int input = std::getchar();
-
         if (input == EOF) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
         const char ch = static_cast<char>(input);
-
         if (ch == '\r' || ch == '\n') {
             if (length == 0) {
                 continue;
@@ -252,21 +216,18 @@ void serialCommandTask(void*)
     }
 }
 
-void showCurrentPattern(std::size_t testIndex, std::size_t patternIndex)
+void showCurrentPattern(std::size_t patternIndex)
 {
-    const TestCase& testCase = kTestCases[testIndex];
     const NamedFrame& pattern = kFrames[patternIndex];
 
     ESP_LOGI(kTag, "");
-    ESP_LOGI(kTag, "========== TEST %u/%u ==========",
-             static_cast<unsigned>(testIndex + 1),
-             static_cast<unsigned>(sizeof(kTestCases) / sizeof(kTestCases[0])));
-    ESP_LOGI(kTag, "PROTOCOL: %s", testCase.label);
-    ESP_LOGI(kTag, "PATTERN: %u/%u", static_cast<unsigned>(patternIndex + 1),
+    ESP_LOGI(kTag, "========== CHANNEL TEST %u/%u ==========",
+             static_cast<unsigned>(patternIndex + 1),
              static_cast<unsigned>(sizeof(kFrames) / sizeof(kFrames[0])));
-    ESP_LOGI(kTag, "EXPECTED: %s", pattern.description);
-    ESP_LOGI(kTag, "Waiting. Type 'next' + Enter to continue.");
-    transmitFrame(pattern.frame, testCase);
+    ESP_LOGI(kTag, "TIMING: %s", kTiming.name);
+    ESP_LOGI(kTag, "PATTERN: %s", pattern.description);
+    ESP_LOGI(kTag, "Observe both LEDs, then type 'next' + Enter.");
+    transmitFrame(pattern.frame);
 }
 
 } // namespace
@@ -278,26 +239,17 @@ void led_protocol_test_run()
     s_commandQueue = xQueueCreate(4, sizeof(Command));
     ESP_ERROR_CHECK(s_commandQueue == nullptr ? ESP_ERR_NO_MEM : ESP_OK);
 
-    BaseType_t taskCreated = xTaskCreate(
-        serialCommandTask,
-        "led_serial_cmd",
-        3072,
-        nullptr,
-        5,
-        nullptr);
+    const BaseType_t taskCreated = xTaskCreate(
+        serialCommandTask, "led_serial_cmd", 3072, nullptr, 5, nullptr);
     ESP_ERROR_CHECK(taskCreated == pdPASS ? ESP_OK : ESP_FAIL);
 
-    ESP_LOGW(kTag, "Manual two-pixel protocol test. DATA=GPIO%d, low brightness.",
-             static_cast<int>(kDataGpio));
+    ESP_LOGW(kTag, "Manual two-pixel channel mapping test. DATA=GPIO%d, brightness=%u.",
+             static_cast<int>(kDataGpio), static_cast<unsigned>(kTestBrightness));
     printHelp();
 
-    constexpr std::size_t testCount = sizeof(kTestCases) / sizeof(kTestCases[0]);
     constexpr std::size_t patternCount = sizeof(kFrames) / sizeof(kFrames[0]);
-
-    std::size_t testIndex = 0;
     std::size_t patternIndex = 0;
-
-    showCurrentPattern(testIndex, patternIndex);
+    showCurrentPattern(patternIndex);
 
     while (true) {
         Command command;
@@ -306,26 +258,18 @@ void led_protocol_test_run()
         }
 
         if (command == Command::Status) {
-            showCurrentPattern(testIndex, patternIndex);
+            showCurrentPattern(patternIndex);
             continue;
         }
 
         if (command == Command::Restart) {
             patternIndex = 0;
-            showCurrentPattern(testIndex, patternIndex);
+            showCurrentPattern(patternIndex);
             continue;
         }
 
-        // 'next' advances one pattern at a time. After the final pattern,
-        // it clears the pixels and advances to the next timing/order candidate.
-        if (patternIndex + 1 < patternCount) {
-            ++patternIndex;
-        } else {
-            transmitFrame(makeBlackFrame(), kTestCases[testIndex]);
-            testIndex = (testIndex + 1) % testCount;
-            patternIndex = 0;
-        }
-
-        showCurrentPattern(testIndex, patternIndex);
+        transmitFrame(makeBlackFrame());
+        patternIndex = (patternIndex + 1) % patternCount;
+        showCurrentPattern(patternIndex);
     }
 }

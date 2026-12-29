@@ -203,12 +203,12 @@ void serialCommandTask(void*)
 
         const char ch = static_cast<char>(input);
 
-        if (ch == '\\r' || ch == '\\n') {
+        if (ch == '\r' || ch == '\n') {
             if (length == 0) {
                 continue;
             }
 
-            line[length] = '\\0';
+            line[length] = '\0';
             length = 0;
 
             if (std::strcmp(line, "help") == 0) {
@@ -234,7 +234,7 @@ void serialCommandTask(void*)
             continue;
         }
 
-        if (ch == '\\b' || ch == 0x7f) {
+        if (ch == '\b' || ch == 0x7f) {
             if (length > 0) {
                 --length;
             }

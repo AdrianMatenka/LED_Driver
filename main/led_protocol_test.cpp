@@ -198,6 +198,11 @@ void serialCommandTask(void*)
 
         line[strcspn(line, "\r\n")] = '\0';
 
+        if (std::strcmp(line, "help") == 0) {
+            printHelp();
+            continue;
+        }
+
         Command command;
         if (std::strcmp(line, "next") == 0) {
             command = Command::Next;

@@ -162,7 +162,7 @@ void transmitFrame(const Frame& frame, const TestCase& testCase)
 
     rmt_transmit_config_t transmitConfig = {};
     transmitConfig.loop_count = 0;
-    transmitConfig.eot_level = 0;
+    transmitConfig.flags.eot_level = 0;
 
     ESP_ERROR_CHECK(rmt_transmit(
         s_txChannel,

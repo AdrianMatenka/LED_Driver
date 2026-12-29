@@ -50,17 +50,18 @@ struct NamedFrame {
 };
 
 constexpr TimingProfile kTiming{"800 kHz candidate A", 8, 17, 16, 9};
+constexpr std::uint8_t B = kTestBrightness;
 
-// Bytes are deliberately sent in RGB order. Each step lights only one
-// transmitted byte in one pixel, allowing the physical channel mapping
-// to be identified without the other pixel affecting the observation.
+// Pixel values are written as RGB in code, then transmitted as BGR.
+// The isolated channel test confirmed: byte 1 = blue, byte 2 = green,
+// byte 3 = red, on both pixels.
 constexpr NamedFrame kFrames[] = {
-    {{{kTestBrightness, 0, 0}, {0, 0, 0}}, "LED 1: first byte only"},
-    {{{0, kTestBrightness, 0}, {0, 0, 0}}, "LED 1: second byte only"},
-    {{{0, 0, kTestBrightness}, {0, 0, 0}}, "LED 1: third byte only"},
-    {{{0, 0, 0}, {kTestBrightness, 0, 0}}, "LED 2: first byte only"},
-    {{{0, 0, 0}, {0, kTestBrightness, 0}}, "LED 2: second byte only"},
-    {{{0, 0, 0}, {0, 0, kTestBrightness}}, "LED 2: third byte only"},
+    {{{B, 0, 0}, {0, B, 0}}, "LED 1 RED, LED 2 GREEN"},
+    {{{0, 0, B}, {B, B, B}}, "LED 1 BLUE, LED 2 WHITE"},
+    {{{B, B, 0}, {B, 0, B}}, "LED 1 YELLOW, LED 2 MAGENTA"},
+    {{{0, B, B}, {B, 12, 0}}, "LED 1 CYAN, LED 2 ORANGE"},
+    {{{B, B, B}, {0, 0, 0}}, "LED 1 WHITE, LED 2 OFF"},
+    {{{0, 0, 0}, {B, B, B}}, "LED 1 OFF, LED 2 WHITE"},
 };
 
 enum class Command : std::uint8_t {
@@ -107,10 +108,10 @@ void initializeRmt()
 
 void transmitFrame(const Frame& frame)
 {
-    // Raw RGB byte order: first, second, third byte for each pixel.
+    // Physical channel order established by testing: B, G, R.
     const std::array<std::uint8_t, kPixelCount * 3> bytes = {
-        frame.first.red, frame.first.green, frame.first.blue,
-        frame.second.red, frame.second.green, frame.second.blue
+        frame.first.blue, frame.first.green, frame.first.red,
+        frame.second.blue, frame.second.green, frame.second.red
     };
 
     std::array<rmt_symbol_word_t, kTotalSymbolCount> symbols = {};
@@ -151,7 +152,8 @@ Frame makeBlackFrame()
 void printHelp()
 {
     ESP_LOGI(kTag, "Commands: next, restart, status, help (then Enter)");
-    ESP_LOGI(kTag, "Each test lights only one byte of one pixel.");
+    ESP_LOGI(kTag, "Six BGR color/position patterns; brightness=%u.",
+             static_cast<unsigned>(kTestBrightness));
 }
 
 void serialCommandTask(void*)
@@ -221,11 +223,11 @@ void showCurrentPattern(std::size_t patternIndex)
     const NamedFrame& pattern = kFrames[patternIndex];
 
     ESP_LOGI(kTag, "");
-    ESP_LOGI(kTag, "========== CHANNEL TEST %u/%u ==========",
+    ESP_LOGI(kTag, "========== BGR COLOR TEST %u/%u ==========",
              static_cast<unsigned>(patternIndex + 1),
              static_cast<unsigned>(sizeof(kFrames) / sizeof(kFrames[0])));
     ESP_LOGI(kTag, "TIMING: %s", kTiming.name);
-    ESP_LOGI(kTag, "PATTERN: %s", pattern.description);
+    ESP_LOGI(kTag, "EXPECTED: %s", pattern.description);
     ESP_LOGI(kTag, "Observe both LEDs, then type 'next' + Enter.");
     transmitFrame(pattern.frame);
 }
@@ -243,7 +245,7 @@ void led_protocol_test_run()
         serialCommandTask, "led_serial_cmd", 3072, nullptr, 5, nullptr);
     ESP_ERROR_CHECK(taskCreated == pdPASS ? ESP_OK : ESP_FAIL);
 
-    ESP_LOGW(kTag, "Manual two-pixel channel mapping test. DATA=GPIO%d, brightness=%u.",
+    ESP_LOGW(kTag, "Manual two-pixel BGR color test. DATA=GPIO%d, brightness=%u.",
              static_cast<int>(kDataGpio), static_cast<unsigned>(kTestBrightness));
     printHelp();
 
